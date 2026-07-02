@@ -44,6 +44,7 @@
       <div class="card-body">
         <video id="webcam" playsinline muted></video>
         <canvas id="scene" width="1280" height="720"></canvas>
+        <div class="chip hidden" id="chip"></div>
 
         <div class="overlay" id="loadOverlay">
           <div class="spinner"></div>
@@ -67,6 +68,7 @@
       <div class="card-footer">
         <div class="footer-left">
           <button id="resetBtn" title="Start over">&#8635;</button>
+          <button id="muteBtn">sound: on</button>
           <span id="timer"></span>
         </div>
         <div class="footer-right">

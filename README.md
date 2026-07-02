@@ -38,6 +38,12 @@ you need internet the first time.
 A square locks with a green check when it lands in its correct spot, like ticking
 a captcha tile. Dropping a square on another one swaps them.
 
+The pinch is measured relative to your hand size, so it works the same whether
+you sit close or far. A small ring follows each hand so you always see where
+you are pointing, tiles light up when you can grab them, and the chip in the
+corner tells you what the system thinks you are doing. Sounds are synthesized
+in the browser and there is a mute toggle in the footer.
+
 ## How it works
 
 - [MediaPipe hand landmarker](https://developers.google.com/mediapipe) reads 21

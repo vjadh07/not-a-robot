@@ -239,6 +239,41 @@ nav {
   height: auto;
 }
 
+/* live tracking readout, top right of the camera view */
+
+.chip {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  background: rgba(10, 14, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+  color: #cdd6e0;
+  font-family: "SF Mono", "Courier New", monospace;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  pointer-events: none;
+}
+
+.chip::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #35c46a;
+  animation: blink 1.6s infinite;
+}
+
+@keyframes blink {
+  50% {
+    opacity: 0.35;
+  }
+}
+
 /* ------------------------------------------------- overlays */
 
 .overlay {
@@ -276,6 +311,14 @@ nav {
   place-items: center;
   font-size: 40px;
   color: #fff;
+  animation: vpop 0.5s cubic-bezier(0.2, 1.6, 0.4, 1);
+}
+
+@keyframes vpop {
+  from {
+    transform: scale(0.2);
+    opacity: 0;
+  }
 }
 
 .verdict-icon.pass {
@@ -308,6 +351,25 @@ nav {
   justify-content: space-between;
   padding: 5px 2px;
   border-bottom: 1px dashed #e4e7eb;
+  opacity: 0;
+  animation: fadeUp 0.4s forwards;
+}
+
+.stat:nth-child(1) { animation-delay: 0.15s; }
+.stat:nth-child(2) { animation-delay: 0.3s; }
+.stat:nth-child(3) { animation-delay: 0.45s; }
+.stat:nth-child(4) { animation-delay: 0.6s; }
+.stat:nth-child(5) { animation-delay: 0.75s; }
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .stat span:first-child {
@@ -369,6 +431,27 @@ nav {
 #timer.urgent {
   color: var(--red);
   font-weight: 700;
+  animation: pulse 1s infinite;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+#muteBtn {
+  border: none;
+  background: none;
+  font-size: 12px;
+  color: var(--gray);
+  cursor: pointer;
+  font-family: inherit;
+  padding: 2px 4px;
+}
+
+#muteBtn:hover {
+  color: var(--ink);
 }
 
 #progress {

@@ -2,27 +2,29 @@
 // face with a hand gesture, then reassembling the shredded pieces in the air.
 import {
   createHandTracker,
+  updateTracked,
   HAND_CONNECTIONS,
-  isFist,
-  isPinching,
   pinchPoint,
 } from "./hands.js";
 import { downloadCertificate } from "./certificate.js";
+import { sfx, ensureAudio, isMuted, setMuted } from "./sounds.js";
 
 const GRID = 3;
 const GUTTER = 8;
-const PINCH_HOLD_MS = 250;
+const PINCH_HOLD_MS = 350;
 const COUNTDOWN_S = 3;
 const PUZZLE_TIME_S = 60;
 const FIST_HOLD_MS = 900;
 const MIN_FRAME_SIDE = 120;
-const GRAB_RADIUS = 160;
+const GLITCH_MS = 450;
+const DRAG_GRACE_MS = 200; // tracking can blip, keep the tile held this long
+const GRAB_PAD = 18; // tiles are easier to hit than they look
 const BRAND_BLUE = "#4a90e2";
 
 // photobooth style filter
 const CONTRAST = 1.28;
 const BRIGHTNESS = 12;
-const NOISE = 14;
+const NOISE = 10;
 
 const $ = (id) => document.getElementById(id);
 const landing = $("landing");
@@ -49,6 +51,8 @@ const timerEl = $("timer");
 const progressEl = $("progress");
 const resetBtn = $("resetBtn");
 const verifyBtn = $("verifyBtn");
+const muteBtn = $("muteBtn");
+const chip = $("chip");
 const video = $("webcam");
 const canvas = $("scene");
 const ctx = canvas.getContext("2d");
@@ -57,13 +61,14 @@ let tracker = null;
 let snapshot = null; // offscreen mirrored copy of the video frame
 let state = "idle"; // idle | framing | countdown | puzzle | verdict
 let loopRunning = false;
-let hands = [];
-let prevPinchPts = [];
+let lastNow = 0;
+let hands = []; // tracked hands: {id, lm, pinch, fist}
 
-let frameBox = null; // live rect between the two pinch points
+let frameBox = null; // eased rect that chases the two pinch points
+let charge = 0; // 0..1, how long the capture pinch has been held
 let frozenBox = null; // square locked in when the countdown starts
-let pinchHoldStart = 0;
 let countdownStart = 0;
+let lastCount = 0;
 let flashUntil = 0;
 
 let board = null; // {x, y, cell, size}
@@ -71,7 +76,10 @@ let photo = null; // square canvas of the captured face
 let tiles = [];
 let lockedCount = 0;
 let allLocked = false;
-let drag = null; // {tile, pt, offX, offY, fromCell}
+let drag = null; // {handId, tile, offX, offY, fromCell, missingSince}
+let hoverTile = null;
+let readyHands = new Set(); // hands that have unpinched since the puzzle began
+let glitchUntil = 0;
 let puzzleStartAt = 0;
 let timerEnd = 0;
 let solveSeconds = 0;
@@ -88,6 +96,7 @@ setInterval(() => {
 
 notRobotBtn.addEventListener("click", () => {
   if (notRobotBtn.classList.contains("busy") || notRobotBtn.classList.contains("flagged")) return;
+  ensureAudio();
   notRobotBtn.classList.add("busy");
   setTimeout(() => {
     notRobotBtn.classList.remove("busy");
@@ -196,14 +205,21 @@ function setHeader(kicker, title, hint) {
   headHint.textContent = hint;
 }
 
+function setChip(text) {
+  if (chip.textContent !== text) chip.textContent = text;
+  chip.classList.toggle("hidden", !text);
+}
+
 function resetToFraming() {
   state = "framing";
   frameBox = null;
+  charge = 0;
   frozenBox = null;
-  pinchHoldStart = 0;
   tiles = [];
   photo = null;
   drag = null;
+  hoverTile = null;
+  readyHands = new Set();
   lockedCount = 0;
   allLocked = false;
   fistStart = 0;
@@ -233,63 +249,95 @@ downloadBtn.addEventListener("click", () => {
   if (result && photo) downloadCertificate({ photo, ...result });
 });
 
+muteBtn.textContent = isMuted() ? "sound: off" : "sound: on";
+muteBtn.addEventListener("click", () => {
+  setMuted(!isMuted());
+  muteBtn.textContent = isMuted() ? "sound: off" : "sound: on";
+});
+
 // ---------------------------------------------------------------- loop
 
-function loop() {
+function loop(now) {
   requestAnimationFrame(loop);
   if (state === "idle") return;
+  const dt = Math.min(50, now - lastNow || 16);
+  lastNow = now;
 
-  hands = [];
   if (tracker && video.readyState >= 2) {
     const res = tracker.detectForVideo(video, performance.now());
-    hands = res.landmarks || [];
+    hands = updateTracked(res.landmarks || [], now);
+  } else {
+    hands = [];
   }
 
-  const now = performance.now();
-  if (state === "framing") updateFraming(now);
+  if (state === "framing") updateFraming(now, dt);
   else if (state === "countdown") updateCountdown(now);
   else if (state === "puzzle") updatePuzzle(now);
 
   draw(now);
-  prevPinchPts = currentPinchPts();
 }
 
-function toPx(lm) {
+function toPx(p) {
   // the video is drawn mirrored, so landmarks are mirrored to match
-  return { x: (1 - lm.x) * canvas.width, y: lm.y * canvas.height };
+  return { x: (1 - p.x) * canvas.width, y: p.y * canvas.height };
 }
 
-function currentPinchPts() {
-  return hands.filter(isPinching).map((lm) => toPx(pinchPoint(lm)));
+function handPt(h) {
+  return toPx(pinchPoint(h.lm));
 }
 
 // ---------------------------------------------------------------- framing
 
-function updateFraming(now) {
-  const pts = currentPinchPts();
-  if (pts.length >= 2) {
-    const [a, b] = pts;
-    frameBox = {
+function updateFraming(now, dt) {
+  const pinchers = hands.filter((h) => h.pinch);
+  let target = null;
+  if (pinchers.length >= 2) {
+    const a = handPt(pinchers[0]);
+    const b = handPt(pinchers[1]);
+    target = {
       x: Math.min(a.x, b.x),
       y: Math.min(a.y, b.y),
       w: Math.abs(a.x - b.x),
       h: Math.abs(a.y - b.y),
     };
-    const bigEnough = Math.max(frameBox.w, frameBox.h) >= MIN_FRAME_SIDE;
-    if (bigEnough) {
-      if (!pinchHoldStart) pinchHoldStart = now;
-      if (now - pinchHoldStart >= PINCH_HOLD_MS) {
-        frozenBox = squareFrom(frameBox);
-        countdownStart = now;
-        state = "countdown";
-        setHeader("Hold still", "Capturing your face", "The photo takes itself");
-      }
+  }
+
+  if (target) {
+    if (!frameBox) {
+      frameBox = target;
     } else {
-      pinchHoldStart = 0;
+      // the box chases the fingers instead of sticking to them, feels calmer
+      frameBox.x += (target.x - frameBox.x) * 0.35;
+      frameBox.y += (target.y - frameBox.y) * 0.35;
+      frameBox.w += (target.w - frameBox.w) * 0.35;
+      frameBox.h += (target.h - frameBox.h) * 0.35;
     }
+  }
+
+  const holding =
+    target && Math.max(target.w, target.h) >= MIN_FRAME_SIDE;
+  if (holding) {
+    charge = Math.min(1, charge + dt / PINCH_HOLD_MS);
   } else {
-    frameBox = null;
-    pinchHoldStart = 0;
+    // decay instead of resetting, so a one frame blip does not punish
+    charge = Math.max(0, charge - dt / 200);
+    if (!target && charge === 0) frameBox = null;
+  }
+
+  setChip(
+    hands.length === 0
+      ? "SCANNING · 0 HANDS"
+      : holding
+        ? `CHARGING ${Math.round(charge * 100)}%`
+        : `TRACKING · ${hands.length} HAND${hands.length > 1 ? "S" : ""}`
+  );
+
+  if (charge >= 1) {
+    frozenBox = squareFrom(frameBox);
+    countdownStart = now;
+    lastCount = COUNTDOWN_S + 1;
+    state = "countdown";
+    setHeader("Hold still", "Capturing your face", "The photo takes itself");
   }
 }
 
@@ -307,8 +355,15 @@ function squareFrom(box) {
 
 function updateCountdown(now) {
   const elapsed = (now - countdownStart) / 1000;
+  const n = Math.ceil(COUNTDOWN_S - elapsed);
+  if (n !== lastCount && n > 0) {
+    lastCount = n;
+    sfx.tick();
+  }
+  setChip("HOLD STILL");
   if (elapsed >= COUNTDOWN_S) {
     capture();
+    sfx.shutter();
     flashUntil = now + 180;
     startPuzzle(now);
   }
@@ -343,7 +398,7 @@ function boothFilter(pctx, side) {
     let v = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
     v = (v - 128) * CONTRAST + 128 + BRIGHTNESS;
     v += (Math.random() - 0.5) * 2 * NOISE;
-    if (y % 4 === 0) v -= 9;
+    if (y % 4 === 0) v -= 6;
     v = Math.max(0, Math.min(255, v));
     d[i] = d[i + 1] = d[i + 2] = v;
   }
@@ -353,6 +408,7 @@ function boothFilter(pctx, side) {
 // ---------------------------------------------------------------- puzzle
 
 function startPuzzle(now) {
+  glitchUntil = now + GLITCH_MS;
   const order = derangement(GRID * GRID);
   tiles = [];
   for (let home = 0; home < GRID * GRID; home++) {
@@ -366,14 +422,16 @@ function startPuzzle(now) {
       targRot: (Math.random() - 0.5) * 0.2,
       locked: false,
       lockAnim: 0,
-      delay: now + 500 + home * 60,
+      delay: glitchUntil + home * 55,
     });
   }
   lockedCount = 0;
   allLocked = false;
   drag = null;
-  puzzleStartAt = now;
-  timerEnd = now + PUZZLE_TIME_S * 1000;
+  hoverTile = null;
+  readyHands = new Set();
+  puzzleStartAt = glitchUntil;
+  timerEnd = glitchUntil + PUZZLE_TIME_S * 1000;
   state = "puzzle";
   setHeader(
     "Robots cannot do this (yet)",
@@ -424,42 +482,55 @@ function updatePuzzle(now) {
     return;
   }
 
-  const pts = currentPinchPts();
+  const inGlitch = now < glitchUntil;
+
+  // hands that have let go at least once are allowed to grab, so nobody
+  // ghost-grabs a tile with a pinch left over from the capture
+  for (const h of hands) {
+    if (!h.pinch) readyHands.add(h.id);
+  }
 
   if (drag) {
-    // follow the pinch that is closest to where the drag was last seen
-    let best = null;
-    let bestD = GRAB_RADIUS;
-    for (const p of pts) {
-      const d = Math.hypot(p.x - drag.pt.x, p.y - drag.pt.y);
-      if (d < bestD) {
-        best = p;
-        bestD = d;
-      }
-    }
-    if (best) {
-      drag.pt = best;
-      drag.tile.x = best.x - drag.offX;
-      drag.tile.y = best.y - drag.offY;
-    } else {
+    const hand = hands.find((h) => h.id === drag.handId);
+    if (hand && hand.pinch) {
+      drag.missingSince = 0;
+      const p = handPt(hand);
+      // the tile trails the pinch a little, which reads as weight
+      drag.tile.x += (p.x - drag.offX - drag.tile.x) * 0.5;
+      drag.tile.y += (p.y - drag.offY - drag.tile.y) * 0.5;
+    } else if (hand && !hand.pinch) {
       releaseDrag();
+    } else {
+      if (!drag.missingSince) drag.missingSince = now;
+      if (now - drag.missingSince > DRAG_GRACE_MS) releaseDrag();
     }
-  } else if (!allLocked) {
-    // a pinch that was not there last frame can grab a tile
-    for (const p of pts) {
-      const isNew = !prevPinchPts.some(
-        (q) => Math.hypot(p.x - q.x, p.y - q.y) < 90
-      );
-      if (!isNew) continue;
+  } else if (!allLocked && !inGlitch) {
+    for (const h of hands) {
+      if (!h.pinch || !readyHands.has(h.id)) continue;
+      const p = handPt(h);
       const tile = tileUnder(p);
       if (tile) {
         drag = {
+          handId: h.id,
           tile,
-          pt: p,
-          offX: p.x - tile.x,
-          offY: p.y - tile.y,
+          offX: Math.max(0, Math.min(board.cell, p.x - tile.x)),
+          offY: Math.max(0, Math.min(board.cell, p.y - tile.y)),
           fromCell: tile.cell,
+          missingSince: 0,
         };
+        sfx.pick();
+        break;
+      }
+    }
+  }
+
+  // what would be grabbed right now, for the hover outline
+  hoverTile = null;
+  if (!drag && !allLocked && !inGlitch) {
+    for (const h of hands) {
+      const t = tileUnder(handPt(h));
+      if (t) {
+        hoverTile = t;
         break;
       }
     }
@@ -475,13 +546,23 @@ function updatePuzzle(now) {
   }
 
   if (allLocked && !result) {
-    const fist = hands.some(isFist);
+    const fist = hands.some((h) => h.fist);
     if (fist) {
       if (!fistStart) fistStart = now;
-      if (now - fistStart >= FIST_HOLD_MS) pass();
+      if (now - fistStart >= FIST_HOLD_MS) {
+        pass();
+        return;
+      }
     } else {
       fistStart = 0;
     }
+    setChip("AWAITING FIST");
+  } else if (inGlitch) {
+    setChip("FRAGMENTING BIOMETRIC");
+  } else if (drag) {
+    setChip(`GRIP · SQUARE ${drag.tile.home + 1}`);
+  } else {
+    setChip(`${hands.length} HAND${hands.length === 1 ? "" : "S"} · ${lockedCount}/9`);
   }
 }
 
@@ -489,7 +570,10 @@ function tileUnder(p) {
   for (let i = tiles.length - 1; i >= 0; i--) {
     const t = tiles[i];
     if (t.locked) continue;
-    if (p.x >= t.x && p.x <= t.x + board.cell && p.y >= t.y && p.y <= t.y + board.cell) {
+    if (
+      p.x >= t.x - GRAB_PAD && p.x <= t.x + board.cell + GRAB_PAD &&
+      p.y >= t.y - GRAB_PAD && p.y <= t.y + board.cell + GRAB_PAD
+    ) {
       return t;
     }
   }
@@ -500,21 +584,30 @@ function releaseDrag() {
   const { tile, fromCell } = drag;
   drag = null;
   const target = cellAt(tile.x + board.cell / 2, tile.y + board.cell / 2);
-  if (target === -1) return; // slides back to its old cell
+  if (target === -1) {
+    sfx.drop();
+    return; // slides back to its old cell
+  }
 
   const occupant = tiles.find((t) => t !== tile && t.cell === target);
-  if (occupant && occupant.locked) return;
+  if (occupant && occupant.locked) {
+    sfx.drop();
+    return;
+  }
 
   tile.cell = target;
+  let lockedSomething = false;
   if (occupant) {
     occupant.cell = fromCell;
-    maybeLock(occupant);
+    lockedSomething = maybeLock(occupant) || lockedSomething;
   }
-  maybeLock(tile);
+  lockedSomething = maybeLock(tile) || lockedSomething;
+  if (lockedSomething) sfx.lock();
+  else sfx.drop();
 }
 
 function maybeLock(tile) {
-  if (tile.locked || tile.cell !== tile.home) return;
+  if (tile.locked || tile.cell !== tile.home) return false;
   tile.locked = true;
   tile.lockAnim = performance.now();
   tile.targRot = 0;
@@ -530,6 +623,7 @@ function maybeLock(tile) {
       "Hold a fist to submit your proof of humanity"
     );
   }
+  return true;
 }
 
 // ---------------------------------------------------------------- verdicts
@@ -547,11 +641,15 @@ function pass() {
     score: (93 + Math.random() * 6).toFixed(1),
   };
   state = "verdict";
+  setChip("");
+  sfx.win();
   showVerdict(true);
 }
 
 function fail() {
   state = "verdict";
+  setChip("");
+  sfx.fail();
   showVerdict(false);
 }
 
@@ -566,10 +664,11 @@ function showVerdict(passed) {
     verdictStats.innerHTML = [
       row("Verification ID", result.id),
       row("Assembly time", result.seconds.toFixed(1) + "s"),
-      row("Humanity score", result.score + "%"),
+      row("Humanity score", `<span id="scoreVal">0.0</span>%`),
       row("Median human", "58s"),
       row("Median robot", "gave up"),
     ].join("");
+    animateScore(parseFloat(result.score));
     verdictFine.textContent =
       "Certificate valid for 24 hours. Humanity must be re-proven daily.";
   } else {
@@ -588,6 +687,19 @@ function row(k, v) {
   return `<div class="stat"><span>${k}</span><span>${v}</span></div>`;
 }
 
+function animateScore(target) {
+  const el = $("scoreVal");
+  if (!el) return;
+  const t0 = performance.now();
+  const dur = 900;
+  (function step() {
+    const k = Math.min(1, (performance.now() - t0) / dur);
+    const eased = 1 - Math.pow(1 - k, 3);
+    el.textContent = (target * eased).toFixed(1);
+    if (k < 1 && !verdict.classList.contains("hidden")) requestAnimationFrame(step);
+  })();
+}
+
 // ---------------------------------------------------------------- drawing
 
 function draw(now) {
@@ -604,7 +716,7 @@ function draw(now) {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
-  if (state === "framing" && frameBox) drawFrameBox(frameBox, now);
+  if (state === "framing" && frameBox) drawFrameBox(frameBox);
   if (state === "countdown") drawCountdown(now);
   if (inPuzzle) drawBoard(now);
 
@@ -627,12 +739,12 @@ function draw(now) {
   }
 }
 
-function drawFrameBox(box, now) {
+function drawFrameBox(box) {
   const { x, y, w, h } = box;
   ctx.strokeStyle = BRAND_BLUE;
-  ctx.lineWidth = 3;
-  const c = Math.min(34, w / 3, h / 3);
-  // photo style corner brackets
+  ctx.lineWidth = 3 + charge * 2;
+  const c = Math.min(34, w / 3, h / 3) + charge * 10;
+  // photo style corner brackets that grow while the pinch is held
   const corners = [
     [x, y, c, 0, 0, c],
     [x + w, y, -c, 0, 0, c],
@@ -646,8 +758,8 @@ function drawFrameBox(box, now) {
     ctx.lineTo(cx + dx2, cy + dy2);
     ctx.stroke();
   }
-  if (pinchHoldStart) {
-    ctx.fillStyle = "rgba(74, 144, 226, 0.15)";
+  if (charge > 0) {
+    ctx.fillStyle = `rgba(74, 144, 226, ${0.06 + charge * 0.14})`;
     ctx.fillRect(x, y, w, h);
   }
 }
@@ -657,9 +769,12 @@ function drawCountdown(now) {
   ctx.strokeStyle = BRAND_BLUE;
   ctx.lineWidth = 4;
   ctx.strokeRect(x, y, side, side);
-  const n = Math.ceil(COUNTDOWN_S - (now - countdownStart) / 1000);
+  const elapsed = (now - countdownStart) / 1000;
+  const n = Math.max(1, Math.ceil(COUNTDOWN_S - elapsed));
+  const frac = elapsed % 1;
+  const pop = 1 + 0.3 * Math.max(0, 1 - frac * 3); // each number lands with a pop
   ctx.fillStyle = "rgba(255,255,255,0.95)";
-  ctx.font = `bold ${Math.round(side * 0.4)}px Arial`;
+  ctx.font = `bold ${Math.round(side * 0.4 * pop)}px Arial`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(String(n), x + side / 2, y + side / 2);
@@ -672,6 +787,11 @@ function drawBoard(now) {
   ctx.fillStyle = "#fff";
   roundRect(board.x - pad, board.y - pad, board.size + pad * 2, board.size + pad * 2, 10);
   ctx.fill();
+
+  if (now < glitchUntil) {
+    drawGlitch(now);
+    return;
+  }
 
   // empty cell placeholders
   ctx.fillStyle = "#e9edf2";
@@ -690,6 +810,12 @@ function drawBoard(now) {
 
   for (const t of ordered) drawTile(t, now);
 
+  if (hoverTile && !drag) {
+    ctx.strokeStyle = BRAND_BLUE;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(hoverTile.x - 2, hoverTile.y - 2, board.cell + 4, board.cell + 4);
+  }
+
   if (allLocked && !result && fistStart) {
     const p = Math.min(1, (now - fistStart) / FIST_HOLD_MS);
     const cy = board.y + board.size + 44;
@@ -702,6 +828,26 @@ function drawBoard(now) {
     ctx.beginPath();
     ctx.arc(canvas.width / 2, cy, 22, -Math.PI / 2, -Math.PI / 2 + p * Math.PI * 2);
     ctx.stroke();
+  }
+}
+
+// the captured photo tears into horizontal slices before scattering
+function drawGlitch(now) {
+  const k = (glitchUntil - now) / GLITCH_MS; // 1 -> 0
+  const side = board.cell * GRID;
+  const slices = 8;
+  const sh = side / slices;
+  for (let i = 0; i < slices; i++) {
+    const dx = (Math.random() - 0.5) * 46 * k;
+    ctx.drawImage(
+      photo,
+      0, i * sh, side, sh,
+      board.x + dx, board.y + i * (sh + (GUTTER * 2) / slices), side, sh
+    );
+  }
+  if (Math.random() < 0.3) {
+    ctx.fillStyle = "rgba(255,255,255,0.12)";
+    ctx.fillRect(board.x, board.y + Math.random() * board.size, board.size, 3);
   }
 }
 
@@ -732,6 +878,11 @@ function drawTile(t, now) {
     // captcha style check in the corner, pops in then settles
     const age = (now - t.lockAnim) / 300;
     const k = Math.min(1, age);
+    if (k < 1) {
+      // brief green wash while the check pops, like ticking a captcha tile
+      ctx.fillStyle = `rgba(52, 168, 83, ${0.25 * (1 - k)})`;
+      ctx.fillRect(t.x, t.y, board.cell, board.cell);
+    }
     const r = 13 * (k < 0.7 ? k / 0.7 * 1.25 : 1.25 - (k - 0.7) / 0.3 * 0.25);
     ctx.fillStyle = "#34a853";
     ctx.beginPath();
@@ -748,8 +899,9 @@ function drawTile(t, now) {
 }
 
 function drawHands() {
-  for (const lm of hands) {
-    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+  for (const h of hands) {
+    const lm = h.lm;
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
     ctx.lineWidth = 2;
     for (const [a, b] of HAND_CONNECTIONS) {
       const pa = toPx(lm[a]);
@@ -759,19 +911,24 @@ function drawHands() {
       ctx.lineTo(pb.x, pb.y);
       ctx.stroke();
     }
-    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
     for (const p of lm) {
       const q = toPx(p);
       ctx.beginPath();
       ctx.arc(q.x, q.y, 3, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (isPinching(lm)) {
-      const p = toPx(pinchPoint(lm));
+    // a cursor ring at the pinch midpoint so you always know where you point
+    const p = handPt(h);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
+    if (h.pinch) {
       ctx.fillStyle = BRAND_BLUE;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
       ctx.fill();
+    } else {
+      ctx.strokeStyle = "rgba(255,255,255,0.9)";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
     }
   }
 }

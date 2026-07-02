@@ -55,7 +55,8 @@ const ctx = canvas.getContext("2d");
 
 let tracker = null;
 let snapshot = null; // offscreen mirrored copy of the video frame
-let state = "idle"; // idle | framing | countdown | puzzle
+let state = "idle"; // idle | framing | countdown | puzzle | verdict
+let loopRunning = false;
 let hands = [];
 let prevPinchPts = [];
 
@@ -86,7 +87,7 @@ setInterval(() => {
 }, 1800);
 
 notRobotBtn.addEventListener("click", () => {
-  if (notRobotBtn.classList.contains("busy")) return;
+  if (notRobotBtn.classList.contains("busy") || notRobotBtn.classList.contains("flagged")) return;
   notRobotBtn.classList.add("busy");
   setTimeout(() => {
     notRobotBtn.classList.remove("busy");
@@ -116,7 +117,10 @@ async function openVerification() {
   stopLoadChatter();
   loadOverlay.classList.add("hidden");
   resetToFraming();
-  requestAnimationFrame(loop);
+  if (!loopRunning) {
+    loopRunning = true;
+    requestAnimationFrame(loop);
+  }
 }
 
 loadRetry.addEventListener("click", openVerification);
@@ -290,7 +294,8 @@ function updateFraming(now) {
 }
 
 function squareFrom(box) {
-  const side = Math.max(box.w, box.h);
+  // never larger than the video itself, or the crop would leave the frame
+  const side = Math.min(Math.max(box.w, box.h), canvas.width, canvas.height);
   let x = box.x + box.w / 2 - side / 2;
   let y = box.y + box.h / 2 - side / 2;
   x = Math.max(0, Math.min(canvas.width - side, x));

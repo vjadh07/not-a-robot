@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Security check | TrustGate</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+
+  <!-- the boring corporate page you got interrupted on -->
+  <div class="landing" id="landing">
+    <nav>
+      <span class="brand">TrustGate&trade; Identity Services</span>
+      <span class="nav-right">&copy; 2030</span>
+    </nav>
+    <main>
+      <h1>One quick check before you continue</h1>
+      <p class="lede">The internet of 2030 is 94% bots. Thank you for your patience.</p>
+
+      <div class="widget">
+        <button class="checkbox" id="notRobotBtn" aria-label="I'm not a robot"></button>
+        <span class="widget-label" id="widgetLabel">I'm not a robot</span>
+        <div class="widget-brand">
+          <div class="widget-logo">TG</div>
+          <small>TrustGate<br />v9.4</small>
+        </div>
+      </div>
+      <p class="widget-note" id="widgetNote">Protected by TrustGate. No mouse movement data is collected. It stopped working in 2027.</p>
+
+      <p class="counter">Robots caught today: <span id="botCounter">8,441,092</span></p>
+    </main>
+  </div>
+
+  <!-- the level 4 verification challenge -->
+  <div class="modal-backdrop hidden" id="modal">
+    <div class="card">
+      <div class="card-header">
+        <p class="kicker" id="headKicker">Verification level 4 &middot; biometric</p>
+        <h2 id="headTitle">Photograph your face</h2>
+        <p class="hint" id="headHint">Frame your face with both hands, then pinch both to capture</p>
+      </div>
+
+      <div class="card-body">
+        <video id="webcam" playsinline muted></video>
+        <canvas id="scene" width="1280" height="720"></canvas>
+
+        <div class="overlay" id="loadOverlay">
+          <div class="spinner"></div>
+          <p id="loadText">Loading biometric module</p>
+          <button class="btn ghost hidden" id="loadRetry">Try again</button>
+        </div>
+
+        <div class="overlay verdict hidden" id="verdict">
+          <div class="verdict-icon pass" id="verdictIcon">&#10003;</div>
+          <h3 id="verdictTitle">You are human (probably)</h3>
+          <p class="verdict-sub" id="verdictSub"></p>
+          <div class="stats" id="verdictStats"></div>
+          <div class="verdict-actions">
+            <button class="btn primary" id="downloadBtn">Download Certificate of Humanity</button>
+            <button class="btn ghost" id="againBtn">Verify again</button>
+          </div>
+          <p class="fine" id="verdictFine"></p>
+        </div>
+      </div>
+
+      <div class="card-footer">
+        <div class="footer-left">
+          <button id="resetBtn" title="Start over">&#8635;</button>
+          <span id="timer"></span>
+        </div>
+        <div class="footer-right">
+          <span id="progress"></span>
+          <button class="btn primary" id="verifyBtn" disabled>Verify</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
